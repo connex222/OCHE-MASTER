@@ -37,6 +37,12 @@ const pass=t=>console.log('PASS complete walk-ons:',t);
   }
   await sendWait(p1,{t:'setup',mode:'x01',options:{start:301},legs:1,bullOff:true,walkons:true},
     tv,state(m=>m.config.walkons===true&&m.config.bullOff===true));
+  const beforePractice = tv.q.length;
+  const practice = await sendWait(p1, { t: 'practice', aim: { x: 0, y: 0 }, power: 1, stability: 0 },
+    p1, m => m.t === 'practice');
+  assert.ok(practice.phys.landing);
+  assert.equal(tv.q.length, beforePractice);
+  pass('Lobby practice returns an impact only to the throwing phone');
   const startIndex=tv.q.length;
   const started=await sendWait(p1,{t:'start'},tv,state(m=>m.phase==='walkon'));
   assert.equal(started.game.currentId,null);
@@ -77,7 +83,13 @@ const pass=t=>console.log('PASS complete walk-ons:',t);
   const repeated=tv.q.slice(repeatStart).filter(m=>m.t==='gameStart');
   assert.equal(repeated.length,1);
   pass('Rematches replay introductions and captain skipping starts the match once');
-  console.log('OCHE COMPLETE WALK-ON QA: 5 checks passed');
+  await sendWait(p1, { t: 'end' }, tv, state(m => m.phase === 'gameOver'));
+  const quickIndex = tv.q.length;
+  await sendWait(p1, { t: 'again', rematch: true, quick: true }, tv, state(m => m.phase === 'bulloff'));
+  assert.ok(tv.q.slice(quickIndex).some(m => m.t === 'gameStart' && m.quickIntro));
+  assert.ok(!tv.q.slice(quickIndex).some(m => m.t === 'walkonIntro'));
+  pass('Quick rematches retain match settings and skip the full walk-on');
+  console.log('OCHE COMPLETE WALK-ON QA: 7 checks passed');
   for(const w of peers)if(w.readyState===WebSocket.OPEN)w.close();
   server.close();process.exit(0);
 })().catch(e=>{console.error('OCHE COMPLETE WALK-ON QA FAILED:',e);
