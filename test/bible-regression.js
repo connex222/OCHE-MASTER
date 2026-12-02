@@ -59,6 +59,20 @@ check('Round the Clock progresses in order and recognises optional bull finish',
 check('Round the Clock doubles and trebles only skip when configured', () => {
   const m=MODES.clock,s=m.create(1,{finishBull:false,skips:true});m.throw(s,0,hit(1,3),ctx(1));assert.equal(s.target[0],4);
 });
+check('Quick Round the Clock finishes on 10 or the optional bull', () => {
+  const mode = MODES.clock;
+  for (const finishBull of [false, true]) {
+    const state = mode.create(1, { lastNumber: 10, finishBull });
+    for (let target = 1; target < 10; target++) assert.equal(mode.throw(state, 0, hit(target)).winner, undefined);
+    const last = mode.throw(state, 0, hit(10));
+    if (finishBull) {
+      assert.equal(last.winner, undefined);
+      assert.equal(mode.want(state, 0), 25);
+      assert.equal(mode.throw(state, 0, hit(25)).winner, 0);
+    } else assert.equal(last.winner, 0);
+    assert.equal(state.hits[0], finishBull ? 11 : 10);
+  }
+});
 check('Round the World ignores singles and requires doubles', () => {
   const m=MODES.world,s=m.create(1,{finishBull:true});m.throw(s,0,hit(1),ctx(1));assert.equal(s.target[0],1);
   m.throw(s,0,hit(1,2),ctx(1));assert.equal(s.target[0],2);

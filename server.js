@@ -24,8 +24,7 @@ const PUBLIC = path.join(__dirname, 'public');
 
 // Timings (ms). The TV animation is built around these.
 const T = {
-  FLIGHT: 1150,     // dart in the air + landing reaction
-  COLLECT: 2100,    // visit total shown, darts pulled out
+  COLLECT: 550,     // leave room for the score call to carry into the handoff
   LEG_BREAK: 5000,  // between legs
   BULL_NEXT: 1800,
   BULL_RESULT: 3000,
@@ -36,7 +35,7 @@ const T = {
 };
 // Test hook: OCHE_SPEED=20 runs every timer 20x faster.
 const SPEED = Math.max(1, Number(process.env.OCHE_SPEED) || 1);
-for (const k of ['FLIGHT', 'COLLECT', 'LEG_BREAK', 'BULL_NEXT', 'BULL_RESULT', 'WALKON_INTRO', 'WALKON_CARD']) T[k] = Math.round(T[k] / SPEED);
+for (const k of ['COLLECT', 'LEG_BREAK', 'BULL_NEXT', 'BULL_RESULT', 'WALKON_INTRO', 'WALKON_CARD']) T[k] = Math.round(T[k] / SPEED);
 
 const MAX_PLAYERS = 8;
 const COLOURS = ['#E8443A', '#2F9BFF', '#F5C518', '#3CCB7F', '#B266FF', '#FF8A3D', '#2DD4CF', '#FF5FA2'];
@@ -128,6 +127,7 @@ function createRoom() {
     config: normaliseConfig({}),
     game: null,
     timers: new Set(),
+    visitSequence: 0,
     lastActive: Date.now()
   };
   rooms.set(room.code, room);
@@ -184,6 +184,8 @@ function publicState(room) {
       order: g.order,
       cur: g.cur,
       currentId,
+      nextId: room.phase === 'playing' ? g.order[nextSeat(room)] :
+        room.phase === 'bulloff' ? (g.order[g.bull.seat + 1] ?? null) : null,
       round: g.round,
       leg: g.leg,
       legsToWin: g.legsToWin,
@@ -198,6 +200,7 @@ function publicState(room) {
       legWinnerId: g.legWinnerId,
       draw: g.draw,
       endText: g.endText,
+      finish: g.finish,
       canUndo: room.phase === 'playing' && g.turnPhase === 'aim' && g.undo.length > 0,
       bull: room.phase === 'bulloff' ? { seat: g.bull.seat, dist: g.bull.dist } : null
     };
@@ -212,7 +215,7 @@ function newStats(ids) {
   return Object.fromEntries(ids.map(id => [id, { darts: 0, visits: 0, points: 0, best: 0, tons: 0, s180: 0, bulls: 0, doubles: 0 }]));
 }
 
-function startGame(room) {
+function startGame(room, quick = false) {
   clearTimers(room);
   const order = room.players.map(p => p.id);
   room.game = {
@@ -225,13 +228,13 @@ function startGame(room) {
     bull: null, walkonIndex: -1
   };
   // Walk-ons are presentation only; they must finish before an official throw.
-  if (room.config.walkons !== false) {
+  if (!quick && room.config.walkons !== false) {
     room.phase = 'walkon';
     room.game.turnPhase = 'walkon';
     pushState(room);
     broadcast(room, { t: 'walkonIntro' });
     later(room, T.WALKON_INTRO, () => nextWalkon(room, 0));
-  } else startMatch(room);
+  } else startMatch(room, quick && room.config.walkons !== false);
 }
 
 function nextWalkon(room, index) {
@@ -243,12 +246,12 @@ function nextWalkon(room, index) {
   later(room, T.WALKON_CARD, () => nextWalkon(room, index + 1));
 }
 
-function startMatch(room) {
+function startMatch(room, quickIntro = false) {
   if (!room.game) return;
   room.game.walkonIndex = -1;
   // The introduction is over. Re-arm the first official throw, including bull-offs.
   room.game.turnPhase = 'aim';
-  broadcast(room, { t: 'gameStart', title: titleFor(room.config) });
+  broadcast(room, { t: 'gameStart', quickIntro, title: titleFor(room.config) });
   const order = room.game.order;
   if (room.config.bullOff && order.length > 1) {
     room.phase = 'bulloff';
@@ -265,6 +268,8 @@ function startLeg(room) {
   g.darts = [];
   g.modeState = mode.create(g.order.length, room.config.options, {});
   g.round = 1;
+  g.finish = null;
+  for (const stat of Object.values(g.stats)) stat.legClockTargets = 0;
   g.turnsThisRound = 0;
   g.cur = g.startSeat;
   g.undo = [];
@@ -328,7 +333,8 @@ function handleThrow(room, player, data) {
   broadcast(room, { t: 'dart', id: player.id, index: g.darts.length - 1, dart, hit, phys, text: res.text || hit.label, bust: !!res.bust, event: res.event || (hit.label === 'BULL' ? 'bull' : null) });
   pushState(room);
 
-  later(room, T.FLIGHT, () => {
+  const reaction = res.winner !== undefined || hit.label === 'BULL' ? 480 : 120;
+  later(room, Math.round((phys.flight.duration + reaction) / SPEED), () => {
     if (res.winner !== undefined) return endLeg(room, res.winner, res.text);
     if (res.turnOver || g.darts.length >= 3) return collect(room, !!res.bust);
     g.turnPhase = 'aim';
@@ -354,6 +360,11 @@ function recordVisit(room, bust) {
   st.best = Math.max(st.best, total);
   if (total >= 100) st.tons++;
   if (total === 180) st.s180++;
+  if (room.config.mode === 'clock') {
+    const targets = g.modeState.hits[g.cur];
+    st.clockHits = (st.clockHits || 0) + targets - (st.legClockTargets || 0);
+    st.legClockTargets = targets;
+  }
   return total;
 }
 
@@ -361,9 +372,9 @@ function collect(room, bust) {
   const g = room.game, mode = MODES[room.config.mode];
   const total = recordVisit(room, bust);
   g.turnPhase = 'collect';
-  broadcast(room, { t: 'visit', id: g.order[g.cur], total, bust, call: !!mode.callsVisit });
+  broadcast(room, { t: 'visit', visitId: ++room.visitSequence, id: g.order[g.cur], total, bust, call: !!mode.callsVisit });
   pushState(room);
-  later(room, T.COLLECT, () => endTurn(room));
+  later(room, T.COLLECT + (total === 180 ? Math.round(550 / SPEED) : 0), () => endTurn(room));
 }
 
 function endTurn(room) {
@@ -374,21 +385,30 @@ function endTurn(room) {
   beginTurn(room);
 }
 
-function advanceSeat(room) {
+function nextSeat(room) {
   const g = room.game, mode = MODES[room.config.mode];
   const n = g.order.length;
-  g.turnsThisRound++;
-  if (g.turnsThisRound >= activeCount(room)) { g.round++; g.turnsThisRound = 0; }
   let next = g.cur;
   for (let i = 0; i < n; i++) {
     next = (next + 1) % n;
     if (!(mode.isOut && mode.isOut(g.modeState, next))) break;
   }
-  g.cur = next;
+  return next;
+}
+
+function advanceSeat(room) {
+  const g = room.game;
+  g.turnsThisRound++;
+  if (g.turnsThisRound >= activeCount(room)) { g.round++; g.turnsThisRound = 0; }
+  g.cur = nextSeat(room);
 }
 
 function endLeg(room, seat, text) {
   const g = room.game;
+  if (seat === g.cur && g.darts.length) {
+    const mode = room.config.mode;
+    g.finish = { id: g.order[seat], mode, darts: g.darts.map(dart => dart.label), total: mode === 'x01' ? g.modeState.turnScored : null };
+  }
   recordVisit(room, false);
   g.turnPhase = 'done';
   g.endText = text || '';
@@ -414,19 +434,19 @@ function endLeg(room, seat, text) {
   }
 }
 
-function bullThrow(room, player, data) {
+function bullThrow(room, player, data, skipped = false) {
   const g = room.game, b = g.bull;
   if (g.turnPhase !== 'aim' || g.order[b.seat] !== player.id) return;
   const { phys, dart } = physicsFor(player, data);
-  const ok = phys.reached && !phys.bounceOut;
+  const ok = !skipped && phys.reached && !phys.bounceOut;
   const dist = ok ? Math.hypot(phys.landing.x, phys.landing.y) : 9999;
   b.dist[player.id] = Math.round(dist * 10) / 10;
-  g.darts = [dart];
+  g.darts = skipped ? [] : [dart];
   g.turnPhase = 'flight';
   touch(room);
-  broadcast(room, { t: 'dart', id: player.id, index: 0, dart, hit: { label: dart.label, score: dart.score }, phys, bulloff: true, text: ok ? Math.round(dist) + ' mm from the bull' : 'Missed the board', event: dart.label === 'BULL' ? 'bull' : null });
+  if (!skipped) broadcast(room, { t: 'dart', id: player.id, index: 0, dart, hit: { label: dart.label, score: dart.score }, phys, bulloff: true, text: ok ? Math.round(dist) + ' mm from the bull' : 'Missed the board', event: dart.label === 'BULL' ? 'bull' : null });
   pushState(room);
-  later(room, T.BULL_NEXT, () => {
+  later(room, skipped ? 0 : T.BULL_NEXT, () => {
     b.seat++;
     g.darts = [];
     if (b.seat >= g.order.length) {
@@ -540,6 +560,12 @@ const HANDLERS = {
     send(room.tv, { t: 'aim', id: player.id, x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, mode: m.mode === 'swipe' ? 'swipe' : 'motion' });
   },
 
+  practice(ws, m, room, player) {
+    if (room.phase !== 'lobby' || player.ws !== ws) return;
+    const { phys, dart } = physicsFor(player, m);
+    send(ws, { t: 'practice', phys, dart });
+  },
+
   throw(ws, m, room, player) { handleThrow(room, player, m); },
 
   undo(ws, m, room, player) {
@@ -553,8 +579,11 @@ const HANDLERS = {
 
   skip(ws, m, room, player) {
     const g = room.game;
-    if (room.captainId !== player.id || !g || room.phase !== 'playing' || g.turnPhase !== 'aim') return;
-    collect(room, false);
+    if (room.captainId !== player.id || !g || g.turnPhase !== 'aim') return;
+    if (room.phase === 'bulloff') {
+      const absent = playerById(room, g.order[g.bull.seat]);
+      if (absent && !absent.online) bullThrow(room, absent, { power: 0 }, true);
+    } else if (room.phase === 'playing') collect(room, false);
   },
 
   end(ws, m, room, player) {
@@ -570,7 +599,7 @@ const HANDLERS = {
 
   again(ws, m, room, player) {
     if (room.captainId !== player.id || room.phase !== 'gameOver') return;
-    if (m.rematch) return startGame(room);
+    if (m.rematch) return startGame(room, m.quick === true);
     clearTimers(room);
     room.game = null;
     room.phase = 'lobby';

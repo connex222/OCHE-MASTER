@@ -81,6 +81,11 @@ const check = (desc, cb) => { cb(); console.log('PASS caller:', desc); };
   clock=6000;visit(oneHundred);
   check('A genuinely later 100 visit is announced normally',()=>assert.equal(called.length,2));
 
+  visit({ ...oneHundred, visitId: 1 });
+  visit({ ...oneHundred, visitId: 2 });
+  visit({ ...oneHundred, visitId: 1 });
+  check('Equal scores in rapid distinct visits both play, but replayed IDs stay silent', () => assert.equal(called.length, 4));
+
   // Check the actual event handler: two voice types should not both say 100
   // when a player scores 100 and the next player happens to require 100.
   const queueCalls=[],muted=[],canceled=[];
