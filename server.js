@@ -18,6 +18,14 @@ const { scoreAt, MISS } = require('./lib/board');
 const { resolveThrow, DIFFICULTY } = require('./lib/physics');
 const { MODES, GENERIC, catalog, normaliseConfig, titleFor } = require('./lib/modes');
 const { AVATARS, BY_ID, freeAvatars } = require('./lib/avatars');
+const { clientIp, isLocalAddress, makeBudget, safeSend } = require('./lib/abuse');
+
+// Abuse limits. Home-network and loopback addresses are exempt from the per-address ones.
+const LIMITS = {
+  MAX_ROOMS: 500, MAX_ROOMS_PER_IP: 3, MAX_CONN_PER_IP: 20, BAD_LOOKUPS_PER_MIN: 30,
+  MSG_PER_SEC: 60, MSG_BURST: 120, OVERFLOWS_BEFORE_KICK: 300, MAX_BUFFERED_BYTES: 1024 * 1024
+};
+const validDifficulty = d => typeof d === 'string' && Object.hasOwn(DIFFICULTY, d);
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, 'public');
@@ -54,10 +62,16 @@ const ROUTES = { '/': 'index.html', '/tv': 'tv.html', '/phone': 'phone.html' };
 let shuttingDown = false;
 
 const server = http.createServer((req, res) => {
+  try { serveHttp(req, res); } catch {
+    if (!res.headersSent) { res.writeHead(400); res.end(); } else res.destroy();
+  }
+});
+function serveHttp(req, res) {
   if (shuttingDown) { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '2' }); return res.end('Server restarting'); }
   let pathname;
   try { pathname = decodeURIComponent(new URL(req.url, 'http://local').pathname); }
   catch { res.writeHead(400); return res.end(); }
+  if (pathname.includes('\0')) { res.writeHead(400); return res.end(); }
   if (pathname === '/health') { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('ok'); }
   if (pathname === '/catalog.json') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(CATALOG)); }
   const rel = ROUTES[pathname] || pathname.replace(/^\/+/, '');
@@ -72,21 +86,25 @@ const server = http.createServer((req, res) => {
       'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600'
     });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).pipe(res);
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   });
-});
+}
 
 /* ----------------------------------------------------------------- helpers */
 const rooms = new Map();
 
 function newCode() {
-  let c;
-  do { c = Array.from({ length: 4 }, () => CODE_CHARS[crypto.randomInt(CODE_CHARS.length)]).join(''); }
-  while (rooms.has(c));
-  return c;
+  for (let tries = 0; tries < 50; tries++) {
+    const c = Array.from({ length: 4 }, () => CODE_CHARS[crypto.randomInt(CODE_CHARS.length)]).join('');
+    if (!rooms.has(c)) return c;
+  }
+  return null;
 }
-function send(ws, msg) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); }
-function broadcast(room, msg) { send(room.tv, msg); for (const p of room.players) send(p.ws, msg); }
+function send(ws, msg) { if (ws && ws.readyState === 1) safeSend(ws, JSON.stringify(msg), LIMITS.MAX_BUFFERED_BYTES); }
+function broadcast(room, msg) {
+  const text = JSON.stringify(msg);   // encode once, not once per screen
+  for (const ws of [room.tv, ...room.players.map(p => p.ws)]) if (ws && ws.readyState === 1) safeSend(ws, text, LIMITS.MAX_BUFFERED_BYTES);
+}
 function playerById(room, id) { return room.players.find(p => p.id === id); }
 function autoAvatar(room, requested) {
   const pool = freeAvatars(room.players);
@@ -94,8 +112,14 @@ function autoAvatar(room, requested) {
   const chosen = pool.find(a => a.id === requested);
   return (chosen || pool[crypto.randomInt(pool.length)]).id;
 }
+// Invisible format characters (right-to-left overrides, zero-width spaces and so on) are removed,
+// except a zero-width joiner inside an emoji sequence.
+const HIDDEN = /[\p{Cf}\p{Co}\p{Cn}]/gu;
+function stripHidden(s) {
+  return s.replace(HIDDEN, (ch, i, all) => ch === '\u200d' && /\p{Extended_Pictographic}\uFE0F?$/u.test(all.slice(Math.max(0, i - 3), i)) && /^\p{Extended_Pictographic}/u.test(all.slice(i + 1, i + 3)) ? ch : '');
+}
 function cleanName(s, fallback) {
-  const n = String(s || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 14);
+  const n = stripHidden(String(s || '').slice(0, 64)).replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 14);
   return n || fallback;
 }
 function later(room, ms, fn) {
@@ -117,8 +141,11 @@ function returnRoomToLobby(room) {
 function touch(room) { room.lastActive = Date.now(); }
 
 function createRoom() {
+  if (rooms.size >= LIMITS.MAX_ROOMS) return null;
+  const code = newCode();
+  if (!code) return null;
   const room = {
-    code: newCode(),
+    code,
     hostKey: crypto.randomBytes(12).toString('hex'),
     tv: null,
     players: [],
@@ -208,7 +235,15 @@ function publicState(room) {
   return st;
 }
 
-function pushState(room) { broadcast(room, publicState(room)); }
+function pushState(room) { room.lastPush = Date.now(); broadcast(room, publicState(room)); }
+// Lobby tweaks (name, avatar, settings) send the room state at most 10 times a second,
+// so one phone cannot flood every screen in the room.
+function pushLobbyState(room) {
+  if (room.pushTimer) return;
+  const wait = (room.lastPush || 0) + 100 - Date.now();
+  if (wait <= 0) return pushState(room);
+  room.pushTimer = setTimeout(() => { room.pushTimer = null; if (rooms.has(room.code)) pushState(room); }, wait);
+}
 
 /* ------------------------------------------------------------------ engine */
 function newStats(ids) {
@@ -255,7 +290,7 @@ function startMatch(room, quickIntro = false) {
   const order = room.game.order;
   if (room.config.bullOff && order.length > 1) {
     room.phase = 'bulloff';
-    room.game.bull = { seat: 0, dist: {} };
+    room.game.bull = { seat: 0, dist: Object.create(null) };
     pushState(room);
     broadcast(room, { t: 'turn', id: order[0], bulloff: true });
   } else {
@@ -467,7 +502,15 @@ function bullThrow(room, player, data, skipped = false) {
 const HANDLERS = {
   host(ws, m) {
     let room = m.code && rooms.get(String(m.code).toUpperCase());
-    if (!room || room.hostKey !== m.hostKey) room = createRoom();
+    if (room && !sameSecret(m.hostKey, room.hostKey)) room = null;
+    if (!room) {
+      if (!ws.local) { let mine = 0; for (const r of rooms.values()) if (r.creatorIp === ws.ip) mine++;
+        if (mine >= LIMITS.MAX_ROOMS_PER_IP) return send(ws, { t: 'error', code: 'tooManyRooms', message: 'Too many games are open from this network. Close one and try again.' }); }
+      room = createRoom();
+      if (!room) return send(ws, { t: 'error', code: 'serverFull', message: 'The server is full right now. Try again in a few minutes.' });
+      room.creatorIp = ws.local ? null : ws.ip;
+    }
+    if (ws.room && ws.room !== room) detach(ws);
     if (room.tv && room.tv !== ws) { send(room.tv, { t: 'replaced' }); try { room.tv.close(); } catch { /* ignore */ } }
     room.tv = ws;
     ws.room = room; ws.role = 'tv';
@@ -477,10 +520,19 @@ const HANDLERS = {
   },
 
   join(ws, m) {
+    if (lookupBlocked(ws)) return send(ws, { t: 'error', code: 'slowDown', message: 'Too many wrong codes. Wait a minute and try again.' });
     const room = rooms.get(String(m.code || '').toUpperCase().trim());
-    if (!room) return send(ws, { t: 'error', code: 'noRoom', message: 'No game with that code. Check the code on the TV.' });
-    const pid = String(m.playerId || '').slice(0, 40);
+    if (!room) { noteBadLookup(ws); return send(ws, { t: 'error', code: 'noRoom', message: 'No game with that code. Check the code on the TV.' }); }
+    let pid = String(m.playerId || '').slice(0, 40);
+    if (!/^[A-Za-z0-9_-]+$/.test(pid) || pid in Object.prototype) pid = '';   // e.g. "__proto__" would break the bull-off order
     let p = pid && playerById(room, pid);
+    // Player ids are public (every phone sees them), so taking back a seat needs that seat's secret key.
+    if (p && !sameSecret(m.seatKey, p.seatKey)) {
+      noteBadLookup(ws);
+      p = null;
+      pid = '';
+    }
+    if (ws.room && !(ws.room === room && ws.role === 'phone' && p && ws.playerId === p.id)) detach(ws);
     if (p) {
       if (p.ws && p.ws !== ws) { send(p.ws, { t: 'replaced' }); try { p.ws.close(); } catch { /* ignore */ } }
       p.ws = ws; p.online = true;
@@ -491,9 +543,10 @@ const HANDLERS = {
       const used = new Set(room.players.map(x => x.colour));
       p = {
         id: pid || crypto.randomUUID(),
+        seatKey: crypto.randomBytes(24).toString('base64url'),
         name: cleanName(m.name, 'Player ' + (room.players.length + 1)),
         colour: COLOURS.find(c => !used.has(c)) || COLOURS[0],
-        difficulty: DIFFICULTY[m.difficulty] ? m.difficulty : 'normal',
+        difficulty: validDifficulty(m.difficulty) ? m.difficulty : 'normal',
         control: m.control === 'swipe' ? 'swipe' : 'motion',
         avatarId: autoAvatar(room, m.avatarId),
         ws, online: true
@@ -505,20 +558,20 @@ const HANDLERS = {
     ws.room = room; ws.role = 'phone'; ws.playerId = p.id;
     refreshCaptain(room);
     touch(room);
-    send(ws, { t: 'welcome', id: p.id, code: room.code, catalog: CATALOG, generic: GENERIC_OPTIONS, colour: p.colour, avatarId: p.avatarId });
+    send(ws, { t: 'welcome', id: p.id, seatKey: p.seatKey, code: room.code, catalog: CATALOG, generic: GENERIC_OPTIONS, colour: p.colour, avatarId: p.avatarId });
     pushState(room);
   },
 
   avatar(ws, m, room, player) {
     if (room.phase !== 'lobby') return send(ws, { t: 'error', code: 'avatarLocked', message: 'Characters can be changed in the lobby.' });
     const id = String(m.avatarId || '');
-    if (!BY_ID[id]) return send(ws, { t: 'error', code: 'avatarInvalid', message: 'Unknown character.' });
+    if (!Object.hasOwn(BY_ID, id)) return send(ws, { t: 'error', code: 'avatarInvalid', message: 'Unknown character.' });
     if (room.players.some(p => p.id !== player.id && p.avatarId === id)) {
       return send(ws, { t: 'error', code: 'avatarTaken', message: 'That character is already taken. Pick another.' });
     }
     player.avatarId = id;
     touch(room);
-    pushState(room);
+    pushLobbyState(room);
   },
 
   skipWalkons(ws, m, room, player) {
@@ -530,7 +583,7 @@ const HANDLERS = {
   setup(ws, m, room, player) {
     if (room.phase !== 'lobby' || room.captainId !== player.id) return;
     room.config = normaliseConfig(m);
-    pushState(room);
+    pushLobbyState(room);
   },
 
   start(ws, m, room, player) {
@@ -544,10 +597,10 @@ const HANDLERS = {
   },
 
   settings(ws, m, room, player) {
-    if (m.difficulty && DIFFICULTY[m.difficulty]) player.difficulty = m.difficulty;
+    if (validDifficulty(m.difficulty)) player.difficulty = m.difficulty;
     if (m.control === 'swipe' || m.control === 'motion') player.control = m.control;
     if (m.name) player.name = cleanName(m.name, player.name);
-    pushState(room);
+    pushLobbyState(room);
   },
 
   aim(ws, m, room, player) {
@@ -627,15 +680,71 @@ const HANDLERS = {
 };
 
 /* --------------------------------------------------------------- websocket */
-const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
+function sameSecret(given, expected) {
+  if (typeof given !== 'string' || typeof expected !== 'string' || given.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+}
+// Wrong room codes and seat keys are budgeted per address so games cannot be found or taken over by guessing.
+const badLookups = makeBudget(LIMITS.BAD_LOOKUPS_PER_MIN);
+const lookupBlocked = ws => !ws.local && badLookups.blocked(ws.ip);
+const noteBadLookup = ws => { if (!ws.local) badLookups(ws.ip); };
 
-wss.on('connection', ws => {
+// Release whatever seat a socket holds before it takes another, so no "ghost" seat stays online.
+function detach(ws) {
+  const room = ws.room;
+  if (room) {
+    if (ws.role === 'tv' && room.tv === ws) room.tv = null;
+    if (ws.role === 'phone') {
+      const p = playerById(room, ws.playerId);
+      if (p && p.ws === ws) {
+        p.ws = null; p.online = false;
+        if (room.phase === 'lobby') room.players = room.players.filter(x => x !== p);
+        refreshCaptain(room);
+        pushState(room);
+      }
+    }
+  }
+  ws.room = null; ws.role = null; ws.playerId = null;
+}
+
+// Browsers may only connect from this site's own pages (or OCHE_ALLOWED_ORIGINS).
+function sameSiteOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const u = new URL(origin);
+    const allow = String(process.env.OCHE_ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+    return u.host === req.headers.host || u.host === req.headers['x-forwarded-host'] || allow.includes(u.origin);
+  } catch { return false; }
+}
+const connCount = new Map();
+const wss = new WebSocketServer({ server, maxPayload: 16 * 1024, verifyClient: ({ req }) => {
+  if (!sameSiteOrigin(req)) return false;
+  const ip = clientIp(req);
+  return isLocalAddress(ip) || (connCount.get(ip) || 0) < LIMITS.MAX_CONN_PER_IP;
+} });
+
+wss.on('connection', (ws, req) => {
   if (shuttingDown) { ws.close(1012, 'Server restarting'); return; }
+  ws.ip = clientIp(req); ws.local = isLocalAddress(ws.ip);
+  if (!ws.local) {
+    connCount.set(ws.ip, (connCount.get(ws.ip) || 0) + 1);
+    ws.once('close', () => { const n = (connCount.get(ws.ip) || 1) - 1; if (n <= 0) connCount.delete(ws.ip); else connCount.set(ws.ip, n); });
+  }
+  // Token bucket: 60 messages a second with bursts of 120; a socket that keeps overflowing is closed.
+  let tokens = LIMITS.MSG_BURST, refilled = Date.now(), overflows = 0;
+  const allow = () => {
+    const now = Date.now();
+    tokens = Math.min(LIMITS.MSG_BURST, tokens + (now - refilled) * LIMITS.MSG_PER_SEC / 1000); refilled = now;
+    if (tokens >= 1) { tokens -= 1; return true; }
+    if (++overflows >= LIMITS.OVERFLOWS_BEFORE_KICK) { try { ws.close(4008, 'rate limit'); } catch { /* ignore */ } }
+    return false;
+  };
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', raw => {
-    if (shuttingDown) return;
+    if (shuttingDown || !allow()) return;
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m.t !== 'string') return;
@@ -647,7 +756,7 @@ wss.on('connection', ws => {
       const room = ws.room;
       if (!room) return;
       if (ws.role === 'tv') {
-        if (room.tv !== ws || m.hostKey !== room.hostKey) return;
+        if (room.tv !== ws || !sameSecret(m.hostKey, room.hostKey)) return;
       } else if (ws.role === 'phone') {
         const player = playerById(room, ws.playerId);
         if (!player || player.id !== room.captainId || !player.online || player.ws !== ws) return;
@@ -658,7 +767,9 @@ wss.on('connection', ws => {
     }
     const fn = HANDLERS[m.t];
     if (!fn) return;
-    if (m.t === 'host' || m.t === 'join') return fn(ws, m);
+    if (m.t === 'host' || m.t === 'join') {
+      try { return fn(ws, m); } catch (e) { console.error('Handler error', m.t, e); return; }
+    }
     const room = ws.room;
     if (!room || ws.role !== 'phone') return;
     const player = playerById(room, ws.playerId);
@@ -703,8 +814,15 @@ const pruneTimer = setInterval(() => {
   const now = Date.now();
   for (const room of rooms.values()) {
     const anyone = (room.tv && room.tv.readyState === 1) || room.players.some(p => p.online);
-    if (!anyone && now - room.lastActive > T.ROOM_IDLE) { clearTimers(room); rooms.delete(room.code); }
+    // A TV left showing the lobby with nobody joined also counts as idle, so open TVs cannot hold the
+    // room limit for ever. Its screen reconnects and gets a fresh room.
+    const idleTv = !room.players.some(p => p.online) && now - room.lastActive > T.ROOM_IDLE * 2;
+    if ((!anyone && now - room.lastActive > T.ROOM_IDLE) || idleTv) {
+      clearTimers(room); rooms.delete(room.code);
+      if (room.tv) { try { room.tv.close(4002, 'room closed'); } catch { /* ignore */ } }
+    }
   }
+  badLookups.sweep(now);
 }, 60000);
 
 server.listen(PORT, () => console.log('OCHE running on port ' + PORT));
@@ -740,6 +858,8 @@ function shutdown(signal) {
   });
   server.closeIdleConnections?.();
 }
+process.on('uncaughtException', e => console.error('OCHE: uncaught exception', e));
+process.on('unhandledRejection', e => console.error('OCHE: unhandled rejection', e));
 process.once('SIGTERM', () => shutdown('SIGTERM'));
 process.once('SIGINT', () => shutdown('SIGINT'));
 

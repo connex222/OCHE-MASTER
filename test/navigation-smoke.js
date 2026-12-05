@@ -40,8 +40,9 @@ const state = (code, test) => m => m.t === 'state' && m.code === code && test(m)
   const b=(await sendWait(tvB,{t:'host'},tvB,m=>m.t==='hosted')).code;
   assert.notEqual(a,b);
   const p1=await connect(), p2=await connect(), p3=await connect();
+  const seatKeys={};   // a phone keeps its private seat key so it can reclaim its seat later
   for(const [p,id] of [[p1,'p1'],[p2,'p2'],[p3,'p3']])
-    await sendWait(p,{t:'join',code:a,playerId:id,name:id},p,m=>m.t==='welcome');
+    seatKeys[id]=(await sendWait(p,{t:'join',code:a,playerId:id,name:id},p,m=>m.t==='welcome')).seatKey;
   const gotA=await waitFrom(tvA,0,state(a,m=>m.players.length===3));
   assert.equal(gotA.captainId,'p1');
 
@@ -78,7 +79,7 @@ const state = (code, test) => m => m.t === 'state' && m.code === code && test(m)
 
   await sendWait(p2,{t:'leave'},tvB,state(b,m=>m.players.length===1));
   const restoredFrom=tvA.q.length;
-  await sendWait(p2,{t:'join',code:a,playerId:'p2',name:'p2'},p2,m=>m.t==='welcome'&&m.code===a);
+  await sendWait(p2,{t:'join',code:a,playerId:'p2',seatKey:seatKeys.p2,name:'p2'},p2,m=>m.t==='welcome'&&m.code===a);
   const again=await waitFrom(tvA,restoredFrom,state(a,m=>m.phase==='playing' && m.players.some(p=>p.id==='p2'&&p.online)));
   assert.equal(again.players.length,2);
   assert.equal(again.game.order.length,2);
