@@ -56,14 +56,15 @@ function statePhase(phase) { return m => m.t === 'state' && m.phase === phase; }
   const hosted = await sendAndWait(tv, { t: 'host' }, tv, m => m.t === 'hosted');
   const room = hosted.code;
   assert.match(room, /^[A-Z]{4}$/);
-  const seats = new Map();
+  const seats = new Map(), seatKeys = new Map();
 
   for (let i = 0; i < 8; i++) {
     const ws = await connect();
     const playerId = 'party' + (i + 1);
     const mark = tv.q.length;
-    await sendAndWait(ws, { t: 'join', code: room, playerId, name: 'Player ' + (i + 1), control: i % 2 ? 'swipe' : 'motion' },
+    const welcome = await sendAndWait(ws, { t: 'join', code: room, playerId, name: 'Player ' + (i + 1), control: i % 2 ? 'swipe' : 'motion' },
       ws, m => m.t === 'welcome');
+    seatKeys.set(playerId, welcome.seatKey);
     await waitFrom(tv, mark, m => m.t === 'state' && m.players.length === i + 1);
     seats.set(playerId, ws);
   }
@@ -88,7 +89,7 @@ function statePhase(phase) { return m => m.t === 'state' && m.phase === phase; }
     m.players.some(p => p.id === 'party4' && !p.online));
   const restored = await connect();
   const restoreFrom = tv.q.length;
-  await sendAndWait(restored, { t: 'join', code: room, playerId: 'party4', name: 'Player 4' },
+  await sendAndWait(restored, { t: 'join', code: room, playerId: 'party4', seatKey: seatKeys.get('party4'), name: 'Player 4' },
     restored, m => m.t === 'welcome');
   await waitFrom(tv, restoreFrom, m => m.t === 'state' && m.players.length === 8 &&
     m.players.some(p => p.id === 'party4' && p.online));

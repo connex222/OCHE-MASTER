@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/simulate.js && node test/dart-impact.js"
+    "test": "node test/simulate.js && node test/dart-impact.js && node test/abuse-limits-20261205.js"
   },
   "engines": {
     "node": ">=18"
