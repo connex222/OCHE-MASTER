@@ -1,1 +1,1 @@
-display.woff2 (Oswald Bold) and chalk.woff2 (Cabin Sketch). See OCHE_BIBLE.md section 4.
+display.woff2 = Oswald Bold, chalk.woff2 = Cabin Sketch Regular. Both SIL Open Font Licence (licence files in this folder). See OCHE_BIBLE.md section 4.
