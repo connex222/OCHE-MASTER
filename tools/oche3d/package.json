@@ -1,0 +1,12 @@
+{
+  "name": "oche3d-build",
+  "private": true,
+  "description": "Builds public/assets/js/oche3d.js (OCHE 3D TV view with three.js bundled in). Not needed by the server.",
+  "scripts": {
+    "build": "esbuild src/oche3d.js --bundle --minify --format=iife --global-name=Oche3D --target=es2019 --legal-comments=eof --outfile=../../public/assets/js/oche3d.js"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "three": "0.187.0"
+  }
+}

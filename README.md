@@ -20,6 +20,7 @@ The game runs **now** with built-in graphics and synthesised sound. When the Cha
 | `public/tv.html` | The TV screen: board, darts in flight, scoreboard, sound, caller |
 | `public/phone.html` | The phone controller: join, lobby, motion throw, swipe throw |
 | `public/index.html` | Front page with two buttons: board or phone |
+| `public/assets/js/oche3d.js` | The 3D TV view (built from `tools/oche3d/`, three.js included, works offline) |
 | `public/assets/` | Drop art, sound and fonts here (all optional) |
 | `test/simulate.js` | Automatic tests, including a full simulated match |
 | `OCHE_BIBLE.md` | Master design document for Claude, ChatGPT and Creative Claw |
@@ -72,7 +73,8 @@ The game runs **now** with built-in graphics and synthesised sound. When the Cha
 - **Calibrate** in Settings: three practice flicks set *your* natural throw as perfect power. Strong and gentle throwers are equally fair after this.
 - **Difficulty** per player: Easy (children), Normal, Pro.
 - **Captain tools** (button on the captain's phone): undo an accidental dart, skip an absent player, end the game.
-- **TV keys:** `M` mutes, `F` goes full screen.
+- **TV keys:** `M` mutes, `F` goes full screen, `3` switches between the 3D and 2D board.
+- **3D view:** on by default on TVs that can handle it. The camera follows each dart in, with slow motion on bullseyes, 180s and game shots. Weak TVs switch to 2D on their own. See `tools/oche3d/README.md`.
 
 ## Safety
 
