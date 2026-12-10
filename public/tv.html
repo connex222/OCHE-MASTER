@@ -283,6 +283,7 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: var(--room
 
 <script src="/assets/js/qrcode.js"></script>
 <script src="/assets/js/number-cues.js"></script>
+<script src="/assets/js/flights.js"></script>
 <!-- 3D TV view (three.js bundled, works offline). If it fails to load the 2D view carries on. -->
 <script src="/assets/js/oche3d.js"></script>
 <script>
@@ -323,17 +324,38 @@ for (const [k, f] of Object.entries(IMG_FILES)) {
   im.src = '/assets/' + f;
 }
 
-// Tinted copies of the white flight layers, one per player colour.
+// Coloured copies of the white flight layers, one per player colour and flight design.
 const tintCache = new Map();
-function tinted(img, colour) {
-  const key = img.src + colour;
+const alphaBoxes = new Map();
+function alphaBox(img) {        // where the flight actually sits inside the sprite
+  if (alphaBoxes.has(img.src)) return alphaBoxes.get(img.src);
+  const c = document.createElement('canvas');
+  c.width = img.naturalWidth; c.height = img.naturalHeight;
+  const x = c.getContext('2d');
+  x.drawImage(img, 0, 0);
+  let box = { x: 0, y: 0, w: c.width, h: c.height };
+  try {
+    const d = x.getImageData(0, 0, c.width, c.height).data;
+    let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;
+    for (let y = 0; y < c.height; y++) for (let i = 0; i < c.width; i++) {
+      if (d[(y * c.width + i) * 4 + 3] > 20) { if (i < x0) x0 = i; if (i > x1) x1 = i; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    }
+    if (x1 >= x0) box = { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+  } catch { /* keep the whole sprite */ }
+  alphaBoxes.set(img.src, box);
+  return box;
+}
+function tinted(img, colour, flight) {
+  const key = img.src + colour + (flight || '');
   if (tintCache.has(key)) return tintCache.get(key);
   const c = document.createElement('canvas');
   c.width = img.naturalWidth; c.height = img.naturalHeight;
   const x = c.getContext('2d');
   x.drawImage(img, 0, 0);
   x.globalCompositeOperation = 'multiply';
-  x.fillStyle = colour; x.fillRect(0, 0, c.width, c.height);
+  const design = flight && window.OcheFlights ? OcheFlights.canvas(flight, colour, 256, 288) : null;
+  if (design) { const b = alphaBox(img); x.drawImage(design, b.x, b.y, b.w, b.h); }
+  else { x.fillStyle = colour; x.fillRect(0, 0, c.width, c.height); }
   x.globalCompositeOperation = 'destination-in';
   x.drawImage(img, 0, 0);
   tintCache.set(key, c);
@@ -695,6 +717,10 @@ let shake = 0, collectStart = 0, lastPhaseKey = '';
 
 function player(id) { return S && S.players.find(p => p.id === id); }
 function colourOf(id) { const p = player(id); return p ? p.colour : '#ffffff'; }
+function flightOf(id) { const p = player(id); return (p && p.flight) || 'classic'; }
+// After the last dart of a visit: darts stay in the board for PULL.wait ms, then come out over PULL.take ms.
+// The server's T.COLLECT (1500 ms) is the total time allowed for this.
+const PULL = { wait: 650, take: 700 };
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 /* =====================================================================
@@ -745,7 +771,7 @@ function drawBackground(now) {
   ctx.fillStyle = g; ctx.fillRect(area.x, area.y, area.w, area.h);
 }
 
-function drawStuckDart(x, y, colour, alpha) {
+function drawStuckDart(x, y, colour, alpha, flight) {
   const p = toScreen(x, y), k = SCALE * cam.z;
   ctx.save(); ctx.globalAlpha = alpha;
   // Contact shadow anchors the steel point to the sisal rather than floating.
@@ -756,7 +782,7 @@ function drawStuckDart(x, y, colour, alpha) {
     const size = 70 * k, sc = size / 512;
     ctx.translate(p.x, p.y); ctx.scale(sc, sc); ctx.translate(-256, -480);
     ctx.drawImage(IMG.stuckBody, 0, 0);
-    ctx.drawImage(tinted(IMG.stuckFlight, colour), 0, 0);
+    ctx.drawImage(tinted(IMG.stuckFlight, colour, flight), 0, 0);
     // Brushed-metal glint, segmented grip and sharper tapered steel point.
     const metal = ctx.createLinearGradient(249, 270, 268, 270);
     metal.addColorStop(0, 'rgba(10,14,18,.65)');
@@ -785,18 +811,26 @@ function drawStuckDart(x, y, colour, alpha) {
     ctx.beginPath(); ctx.moveTo(bx * 0.25, by * 0.25); ctx.lineTo(bx, by); ctx.stroke();
     ctx.strokeStyle = '#222'; ctx.lineWidth = Math.max(2, 2.2 * k);
     ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(fx, fy); ctx.stroke();
-    drawFlight(fx, fy, 16 * k, colour, 0.45);
+    drawFlight(fx, fy, 16 * k, colour, 0.45, 0, flight);
   }
   ctx.restore();
 }
 
 /* Four flight vanes seen end-on, squashed by `tilt` (1 = seen straight from behind). */
-function drawFlight(x, y, r, colour, tilt, spin = 0) {
+function flightPattern(colour, flight, r) {
+  if (!flight || !window.OcheFlights) return colour;
+  const p = ctx.createPattern(OcheFlights.canvas(flight, colour, 48, 54), 'repeat');
+  if (!p) return colour;
+  if (p.setTransform && window.DOMMatrix) p.setTransform(new DOMMatrix().translate(-r, -r).scale(Math.max(0.05, r * 2 / 48)));
+  return p;
+}
+function drawFlight(x, y, r, colour, tilt, spin = 0, flight) {
   ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4 + spin);
+  const fill = flightPattern(colour, flight, r);
   for (let i = 0; i < 4; i++) {
     ctx.rotate(Math.PI / 2);
     ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(r * 0.35, -r * 0.18 * tilt); ctx.lineTo(r, -r * 0.42 * tilt); ctx.lineTo(r * 0.92, r * 0.04); ctx.closePath();
-    ctx.fillStyle = colour; ctx.fill();
+    ctx.fillStyle = fill; ctx.fill();
     ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = Math.max(1, r * 0.06); ctx.stroke();
   }
   ctx.fillStyle = '#ddd'; ctx.beginPath(); ctx.arc(0, 0, r * 0.12, 0, Math.PI * 2); ctx.fill();
@@ -817,14 +851,14 @@ function drawFlyingDart(fl, now) {
     const size = 60 * k, sc = size / 512;
     ctx.translate(sx, sy); ctx.rotate(spin); ctx.scale(sc, sc); ctx.translate(-256, -256);
     ctx.drawImage(IMG.flyBody, 0, 0);
-    ctx.drawImage(tinted(IMG.flyFlight, fl.colour), 0, 0);
+    ctx.drawImage(tinted(IMG.flyFlight, fl.colour, fl.flight), 0, 0);
     // Slim specular line makes the moving barrel read as machined steel.
     ctx.strokeStyle = 'rgba(245,249,250,.72)'; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(250, 312); ctx.lineTo(258, 226); ctx.stroke();
   } else {
     ctx.fillStyle = 'rgba(0,0,0,0.25)';
     ctx.beginPath(); ctx.ellipse(sx + 6 * k, sy + 10 * k, 14 * k, 6 * k, 0, 0, Math.PI * 2); ctx.fill();
-    drawFlight(sx, sy, 15 * k, fl.colour, 1, spin);
+    drawFlight(sx, sy, 15 * k, fl.colour, 1, spin, fl.flight);
   }
   ctx.restore();
   return t >= 1;
@@ -862,13 +896,14 @@ function draw3d(now) {
   const g = S && S.game;
   if (g) {
     let alpha = 1;
-    if (g.turnPhase === 'collect' && collectStart) alpha = 1 - Math.min(1, Math.max(0, (now - collectStart - 210) / 320));
-    const colour = colourOf(g.currentId || (flying && flying.id) || g.order[g.cur]);
+    if (g.turnPhase === 'collect' && collectStart) alpha = 1 - Math.min(1, Math.max(0, (now - collectStart - PULL.wait) / PULL.take));
+    const owner = g.currentId || (flying && flying.id) || g.order[g.cur];
+    const colour = colourOf(owner), flight = flightOf(owner);
     g.darts.forEach((d, i) => {
       if (flying && flying.index === i) return;
       if (!d.reached || d.bounceOut) return;
       if (Math.hypot(d.x, d.y) > B.SUR + 6) return;
-      st.darts.push({ x: d.x, y: d.y, colour, alpha });
+      st.darts.push({ x: d.x, y: d.y, colour, flight, alpha });
     });
     const a = g.turnPhase === 'aim' && g.currentId && aims[g.currentId];
     if (a) {
@@ -928,13 +963,14 @@ function draw(now) {
   if (S && S.game) {
     const g = S.game;
     let alpha = 1;
-    if (g.turnPhase === 'collect' && collectStart) alpha = 1 - Math.min(1, Math.max(0, (now - collectStart - 210) / 320));
-    const colour = colourOf(g.currentId || (flying && flying.id) || g.order[g.cur]);
+    if (g.turnPhase === 'collect' && collectStart) alpha = 1 - Math.min(1, Math.max(0, (now - collectStart - PULL.wait) / PULL.take));
+    const owner = g.currentId || (flying && flying.id) || g.order[g.cur];
+    const colour = colourOf(owner), flight = flightOf(owner);
     g.darts.forEach((d, i) => {
       if (flying && flying.index === i) return;
       if (!d.reached || d.bounceOut) return;
       if (Math.hypot(d.x, d.y) > B.SUR + 6) return;
-      drawStuckDart(d.x, d.y, colour, alpha);
+      drawStuckDart(d.x, d.y, colour, alpha, flight);
     });
   }
 
@@ -946,7 +982,7 @@ function draw(now) {
     ctx.save(); ctx.globalAlpha = 1 - t;
     ctx.translate(p.x + f.vx * t * 60, p.y + 900 * t * t * (area.h / 900));
     ctx.rotate(t * f.spin);
-    drawFlight(0, 0, 12 * SCALE * cam.z, f.colour, 0.6);
+    drawFlight(0, 0, 12 * SCALE * cam.z, f.colour, 0.6, 0, f.flight);
     ctx.restore();
   }
 
@@ -972,11 +1008,11 @@ function land(fl, now) {
   const r = Math.hypot(fl.x, fl.y);
   const p = toScreen(fl.x, fl.y);
   if (!fl.reached) {
-    falling.push({ x: fl.x, y: Math.max(fl.y, -B.SUR), start: now, vx: 0, spin: 2, colour: fl.colour });
+    falling.push({ x: fl.x, y: Math.max(fl.y, -B.SUR), start: now, vx: 0, spin: 2, colour: fl.colour, flight: fl.flight });
     Sound.play('dart_fall');
   } else if (fl.bounceOut) {
     Sound.play('impact_wire');
-    falling.push({ x: fl.x, y: fl.y, start: now, vx: (Math.random() - 0.5) * 2, spin: (Math.random() - 0.5) * 8, colour: fl.colour });
+    falling.push({ x: fl.x, y: fl.y, start: now, vx: (Math.random() - 0.5) * 2, spin: (Math.random() - 0.5) * 8, colour: fl.colour, flight: fl.flight });
     Sound.play('dart_fall');
     shake = 0.5;
   } else if (r > B.SUR + 6) {
@@ -1382,7 +1418,7 @@ function onDart(m) {
   flying = {
     id: m.id, index: m.index, start: now, dur: m.phys.flight.duration,
     fromX: from.x, fromY: area.h * 1.08, x: m.dart.x, y: m.dart.y, aimX: m.phys.aim.x,
-    arc: m.phys.flight.arc, wobble: m.phys.flight.wobble, reached: m.dart.reached, bounceOut: m.dart.bounceOut, colour,
+    arc: m.phys.flight.arc, wobble: m.phys.flight.wobble, reached: m.dart.reached, bounceOut: m.dart.bounceOut, colour, flight: flightOf(m.id),
     onLand: () => {
       flightScoreView = null;
       renderPanel();

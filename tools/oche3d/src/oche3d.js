@@ -191,8 +191,35 @@ export function create(opts) {
   const flightShape = new Shape();
   flightShape.moveTo(0.8, 111); flightShape.lineTo(6, 112); flightShape.lineTo(17, 131);
   flightShape.lineTo(17.5, 150); flightShape.lineTo(0.8, 150); flightShape.closePath();
-  const flightGeo = new ShapeGeometry(flightShape);
-  flightGeo.rotateX(-Math.PI / 2);
+  // Two copies of the vane: one shows the right half of the flight design, one the left half
+  // (same layout as OcheFlights.paint: v = 1 at the tail, 0 at the front).
+  function vaneGeo(side) {
+    const g = new ShapeGeometry(flightShape);
+    const pos = g.attributes.position, uv = g.attributes.uv;
+    for (let i = 0; i < pos.count; i++) {
+      const r = pos.getX(i), along = pos.getY(i);
+      uv.setXY(i, 0.5 + side * 0.5 * Math.min(1, r / 17.5), (along - 111) / 39);
+    }
+    uv.needsUpdate = true;
+    g.rotateX(-Math.PI / 2);
+    return g;
+  }
+  const flightGeos = [vaneGeo(1), vaneGeo(-1)];
+  const flightTex = new Map();
+  function flightTexture(flight, colour) {
+    const F = window.OcheFlights;
+    if (!F || !flight) return null;
+    const key = flight + '|' + colour;
+    if (flightTex.has(key)) return flightTex.get(key);
+    const c = F.canvas(flight, colour, 256, 288);
+    if (!c) return null;
+    const t = new CanvasTexture(c);
+    t.colorSpace = SRGBColorSpace;
+    t.anisotropy = Math.min(4, caps.getMaxAnisotropy ? caps.getMaxAnisotropy() : 1);
+    if (flightTex.size > 64) { flightTex.forEach(x => x.dispose()); flightTex.clear(); }
+    flightTex.set(key, t);
+    return t;
+  }
 
   function makeDart() {
     const g = new Group();
@@ -201,20 +228,26 @@ export function create(opts) {
       const m = new Mesh(geo, mat); m.castShadow = true; g.add(m);
     }
     for (let i = 0; i < 4; i++) {
-      const f = new Mesh(flightGeo, flightMat);
+      const f = new Mesh(flightGeos[i % 2], flightMat);
       f.rotation.z = Math.PI / 4 + i * Math.PI / 2;
       f.castShadow = true;
       g.add(f);
     }
     g.visible = false;
     scene.add(g);
-    return { group: g, flightMat, colour: '' };
+    return { group: g, flightMat, look: '' };
   }
   const darts = [];
   for (let i = 0; i < MAX_DARTS; i++) darts.push(makeDart());
   let dartCursor = 0;
-  function setColour(d, colour) {
-    if (d.colour !== colour) { d.flightMat.color.set(colour || '#ffffff'); d.colour = colour; }
+  function setColour(d, colour, flight) {
+    const look = (colour || '#ffffff') + '|' + (flight || '');
+    if (d.look === look) return;
+    d.look = look;
+    const tex = flightTexture(flight, colour || '#ffffff');
+    d.flightMat.map = tex;
+    d.flightMat.color.set(tex ? '#ffffff' : (colour || '#ffffff'));
+    d.flightMat.needsUpdate = true;
   }
 
   /* Sisal dust. */
@@ -383,7 +416,7 @@ export function create(opts) {
     }
     if (!stuck) {
       const d = nextDart();
-      setColour(d, fl.colour);
+      setColour(d, fl.colour, fl.flight);
       falling.push({
         d, start: now,
         p: v3.P1.clone(),
@@ -397,7 +430,7 @@ export function create(opts) {
   }
 
   /* ---------- per-frame drawing ---------- */
-  function placeStuck(d, x, y, colour, alpha, now) {
+  function placeStuck(d, x, y, colour, alpha, now, flight) {
     const key = keyOf(x, y);
     let dir = finalDir.get(key);
     if (!dir) {
@@ -405,7 +438,7 @@ export function create(opts) {
       dir = new Vector3((h - 0.5) * 0.14, -0.16 - h * 0.1, -1).normalize();
       finalDir.set(key, dir);
     }
-    setColour(d, colour);
+    setColour(d, colour, flight);
     const g = d.group;
     const pulled = 1 - alpha;                                 // collecting: darts come out of the board
     g.position.set(x, y, 0).addScaledVector(dir, 6 - pulled * 170);
@@ -446,7 +479,7 @@ export function create(opts) {
     let used = 0;
     for (const s of st.darts) {
       if (used >= MAX_DARTS - 4) break;
-      placeStuck(darts[used++], s.x, s.y, s.colour, s.alpha, now);
+      placeStuck(darts[used++], s.x, s.y, s.colour, s.alpha, now, s.flight);
     }
     for (let i = used; i < MAX_DARTS - 4; i++) darts[i].group.visible = false;
 
@@ -457,7 +490,7 @@ export function create(opts) {
     if (fl) {
       if (!fl.v3) prepareFlight(fl);
       flyT = progress(fl, now);
-      setColour(flyDart, fl.colour);
+      setColour(flyDart, fl.colour, fl.flight);
       const g = flyDart.group;
       pathAt(fl.v3, flyT, g.position);
       dirAt(fl.v3, flyT, tmpC);

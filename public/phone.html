@@ -132,6 +132,16 @@ input:focus { border-color: var(--brass); }
 #walkonWait b { color:var(--brass); font:800 23px var(--display); }
 #walkonSkip[hidden] { display:none; }
 @media(max-width:340px) { #avatarGrid { grid-template-columns:repeat(2,minmax(0,1fr)); } .avatarPicked .portrait { width:90px; } }
+#yourFlights { display:flex; align-items:center; gap:14px; }
+#yourFlights canvas { width:64px; height:72px; flex:none; filter:drop-shadow(0 2px 4px #0008); }
+#yourFlights .fInfo { flex:1; min-width:0; }
+#yourFlights .fInfo b { display:block; font:800 19px var(--display); }
+#flightGrid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+.flightChoice { min-width:0; padding:8px 4px 6px; border:2px solid var(--line); border-radius:12px; background:#161D1B; color:var(--chalk); font:700 12px/1.25 var(--body); cursor:pointer; }
+.flightChoice canvas { display:block; width:64px; height:72px; margin:0 auto 4px; filter:drop-shadow(0 2px 3px #0009); }
+.flightChoice.selected { border-color:var(--brass); background:#302713; }
+.flightChoice:focus-visible { outline:3px solid var(--brass); outline-offset:2px; }
+@media(min-width:420px) { #flightGrid { grid-template-columns:repeat(4,minmax(0,1fr)); } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 .practice-exit { margin: 0; }
 .scr:not(.practising) .practice-exit, #practiceTrace[hidden] { display: none; }
@@ -180,6 +190,11 @@ input:focus { border-color: var(--brass); }
       <div class="err" id="avatarErr" role="status"></div>
       <div id="avatarGrid" aria-label="Available characters"></div>
     </details>
+  </section>
+  <section class="card" aria-labelledby="flightHeading">
+    <h2 id="flightHeading" style="margin-bottom:10px">Your flights</h2>
+    <div id="yourFlights"><canvas width="128" height="144" aria-hidden="true"></canvas><div class="fInfo"><b id="flightName"></b><span class="dim" style="font-size:14px">Shown on your darts on the TV</span></div></div>
+    <button class="btn ghost" data-open="flightSheet" type="button" style="margin-top:12px">Customise flights</button>
   </section>
   <div id="captainSetup" hidden>
     <h2>Pick the game</h2>
@@ -251,6 +266,7 @@ input:focus { border-color: var(--brass); }
   <p class="dim" style="font-size:15px">Easy is forgiving, good for children. Pro spreads your darts more.</p>
   <div><label>How you throw</label><div class="seg" id="segControl"><button data-v="motion" type="button">Phone</button><button data-v="swipe" type="button">Swipe</button></div></div>
   <div id="sensBox"><label>Aim speed</label><div class="seg" id="segSens"><button data-v="5" type="button">Slow</button><button data-v="7" type="button">Medium</button><button data-v="10" type="button">Fast</button></div></div>
+  <button class="btn ghost" data-open="flightSheet" type="button">Customise flights</button>
   <button class="btn ghost" id="calibBtn" type="button">Calibrate my throw</button>
   <button class="btn ghost" id="leaveBtn" type="button">Leave game</button>
   <button class="btn" data-close type="button">Done</button>
@@ -267,6 +283,14 @@ input:focus { border-color: var(--brass); }
   <button class="btn" data-close type="button">Close</button>
 </div></div>
 
+<!-- Flight designs -->
+<div class="sheet" id="flightSheet"><div>
+  <h2>Customise flights</h2>
+  <p class="dim" style="font-size:15px">Pick a design for your darts. Most designs use your player colour, so everyone can still tell whose darts are whose. You can change any time, even mid-game.</p>
+  <div id="flightGrid" role="radiogroup" aria-label="Flight designs"></div>
+  <button class="btn" data-close type="button">Done</button>
+</div></div>
+
 <!-- Calibration -->
 <div id="calib" role="dialog" aria-labelledby="calibTitle">
   <h2 id="calibTitle">Calibrate your throw</h2>
@@ -277,6 +301,7 @@ input:focus { border-color: var(--brass); }
   <button class="btn ghost" id="calibCancel" type="button">Cancel</button>
 </div>
 
+<script src="/assets/js/flights.js"></script>
 <script>
 'use strict';
 /* =====================================================================
@@ -298,6 +323,9 @@ let pid = store.get('pid', null);
 if (!pid) { pid = (crypto.randomUUID ? crypto.randomUUID() : 'p' + Math.random().toString(36).slice(2) + Date.now().toString(36)); store.set('pid', pid); }
 let control = store.get('control', null);
 let difficulty = store.get('difficulty', 'normal');
+const FL = window.OcheFlights || null;
+let flight = store.get('flight', 'classic');
+if (FL && !FL.valid(flight)) flight = FL.DEFAULT;
 let sens = store.get('sens', 7);
 
 const $ = id => document.getElementById(id);
@@ -331,7 +359,7 @@ function setNetworkStatus(connected) {
   if (!connected) $('netNotice').textContent = serverRestartPending ? 'Server restarting — wait for the TV to show a new room QR. Throws are paused.' : 'Connection lost — reconnecting. Throws are paused.';
 }
 // The seat key proves this phone owns its seat; it is never shown to anyone else.
-function sendJoin() { send({ t: 'join', code, name: store.get('name', ''), playerId: pid, seatKey: store.get('seat.' + code, null), difficulty, control: control || 'motion', avatarId: store.get('avatarId', null) }); }
+function sendJoin() { send({ t: 'join', code, name: store.get('name', ''), playerId: pid, seatKey: store.get('seat.' + code, null), difficulty, control: control || 'motion', flight, avatarId: store.get('avatarId', null) }); }
 
 let lobbyPractice = false, practiceTrace = null;
 
@@ -766,7 +794,45 @@ document.addEventListener('click', e => {
   if (o) { $(o.dataset.open).classList.add('on'); syncSettings(); return; }
   if (e.target.closest('[data-close]') || e.target.classList.contains('sheet')) document.querySelectorAll('.sheet').forEach(s => s.classList.remove('on'));
 });
+/* ---------------- flight designs ---------------- */
+let flightGridKey = '';
+function myColour() { return (me && me.colour) || getComputedStyle(document.documentElement).getPropertyValue('--pc').trim() || '#E8443A'; }
+function drawFlightInto(cv, id, colour) {
+  if (!FL) return;
+  const x = cv.getContext('2d');
+  x.clearRect(0, 0, cv.width, cv.height);
+  x.drawImage(FL.canvas(id, colour, cv.width, cv.height, true), 0, 0);
+}
+function renderFlights() {
+  if (!FL) return;
+  const colour = myColour();
+  const pick = FL.LIST.find(d => d.id === flight) || FL.LIST[0];
+  drawFlightInto(document.querySelector('#yourFlights canvas'), pick.id, colour);
+  $('flightName').textContent = pick.name;
+  const grid = $('flightGrid');
+  if (flightGridKey !== colour) {
+    flightGridKey = colour;
+    grid.innerHTML = FL.LIST.map(d => '<button class="flightChoice" type="button" role="radio" data-flight="' + d.id + '"><canvas width="128" height="144" aria-hidden="true"></canvas>' + esc(d.name) + '</button>').join('');
+    grid.querySelectorAll('.flightChoice').forEach(b => drawFlightInto(b.querySelector('canvas'), b.dataset.flight, colour));
+  }
+  grid.querySelectorAll('.flightChoice').forEach(b => {
+    const on = b.dataset.flight === flight;
+    b.classList.toggle('selected', on);
+    b.setAttribute('aria-checked', String(on));
+  });
+}
+$('flightGrid').addEventListener('click', e => {
+  const b = e.target.closest('[data-flight]');
+  if (!b || !FL || !FL.valid(b.dataset.flight)) return;
+  flight = b.dataset.flight;
+  store.set('flight', flight);
+  send({ t: 'settings', flight });
+  if (navigator.vibrate) navigator.vibrate(10);
+  renderFlights();
+});
+
 function syncSettings() {
+  renderFlights();
   for (const [id, v] of [['segDiff', difficulty], ['segControl', control], ['segSens', String(sens)]]) {
     $(id).querySelectorAll('button').forEach(b => b.classList.toggle('sel', b.dataset.v === String(v)));
   }
@@ -1039,8 +1105,15 @@ const Swipe = (() => {
     const g = c.createLinearGradient(-8, 0, 8, 0); g.addColorStop(0, '#5f646b'); g.addColorStop(0.5, '#f1f3f5'); g.addColorStop(1, '#43474d');
     c.fillStyle = g; c.beginPath(); if (c.roundRect) c.roundRect(-8, -48, 16, 48, 6); else c.rect(-8, -48, 16, 48); c.fill();
     c.strokeStyle = '#8C939B'; c.lineWidth = 5; c.beginPath(); c.moveTo(0, 0); c.lineTo(0, 30); c.stroke();
-    c.fillStyle = pc; c.strokeStyle = 'rgba(0,0,0,.5)'; c.lineWidth = 2;
-    c.beginPath(); c.moveTo(0, 18); c.lineTo(-30, 46); c.lineTo(-26, 66); c.lineTo(0, 52); c.lineTo(26, 66); c.lineTo(30, 46); c.closePath(); c.fill(); c.stroke();
+    if (FL) {
+      // Your chosen flight design (tail at the bottom, so the design is flipped upright-down).
+      c.save(); c.translate(0, 72); c.scale(1, -1);
+      c.drawImage(FL.canvas(flight, pc, 128, 144, true), -32, 0, 64, 58);
+      c.restore();
+    } else {
+      c.fillStyle = pc; c.strokeStyle = 'rgba(0,0,0,.5)'; c.lineWidth = 2;
+      c.beginPath(); c.moveTo(0, 18); c.lineTo(-30, 46); c.lineTo(-26, 66); c.lineTo(0, 52); c.lineTo(26, 66); c.lineTo(30, 46); c.closePath(); c.fill(); c.stroke();
+    }
     c.restore();
   }
 

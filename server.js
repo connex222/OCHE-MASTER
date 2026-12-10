@@ -25,6 +25,8 @@ const LIMITS = {
   MAX_ROOMS: 500, MAX_ROOMS_PER_IP: 3, MAX_CONN_PER_IP: 20, BAD_LOOKUPS_PER_MIN: 30,
   MSG_PER_SEC: 60, MSG_BURST: 120, OVERFLOWS_BEFORE_KICK: 300, MAX_BUFFERED_BYTES: 1024 * 1024
 };
+const FLIGHTS = require('./public/assets/js/flights.js');
+const validFlight = f => FLIGHTS.valid(f);
 const validDifficulty = d => typeof d === 'string' && Object.hasOwn(DIFFICULTY, d);
 
 const PORT = process.env.PORT || 3000;
@@ -32,7 +34,7 @@ const PUBLIC = path.join(__dirname, 'public');
 
 // Timings (ms). The TV animation is built around these.
 const T = {
-  COLLECT: 550,     // leave room for the score call to carry into the handoff
+  COLLECT: 1500,    // darts stay in the board long enough to admire, then come out slowly
   LEG_BREAK: 5000,  // between legs
   BULL_NEXT: 1800,
   BULL_RESULT: 3000,
@@ -192,7 +194,7 @@ function publicState(room) {
     code: room.code,
     phase: room.phase,
     captainId: room.captainId,
-    players: room.players.map(p => ({ id: p.id, name: p.name, colour: p.colour, avatarId: p.avatarId, online: p.online, difficulty: p.difficulty, control: p.control })),
+    players: room.players.map(p => ({ id: p.id, name: p.name, colour: p.colour, flight: p.flight, avatarId: p.avatarId, online: p.online, difficulty: p.difficulty, control: p.control })),
     avatars: AVATARS,
     config: room.config,
     title: titleFor(room.config)
@@ -537,6 +539,7 @@ const HANDLERS = {
       if (p.ws && p.ws !== ws) { send(p.ws, { t: 'replaced' }); try { p.ws.close(); } catch { /* ignore */ } }
       p.ws = ws; p.online = true;
       if (m.name) p.name = cleanName(m.name, p.name);
+      if (validFlight(m.flight)) p.flight = m.flight;
     } else {
       if (room.phase !== 'lobby') return send(ws, { t: 'error', code: 'inProgress', message: 'A game is in progress. You can join when it finishes.' });
       if (room.players.length >= MAX_PLAYERS) return send(ws, { t: 'error', code: 'full', message: 'This game is full (8 players).' });
@@ -548,6 +551,7 @@ const HANDLERS = {
         colour: COLOURS.find(c => !used.has(c)) || COLOURS[0],
         difficulty: validDifficulty(m.difficulty) ? m.difficulty : 'normal',
         control: m.control === 'swipe' ? 'swipe' : 'motion',
+        flight: validFlight(m.flight) ? m.flight : FLIGHTS.DEFAULT,
         avatarId: autoAvatar(room, m.avatarId),
         ws, online: true
       };
@@ -599,6 +603,7 @@ const HANDLERS = {
   settings(ws, m, room, player) {
     if (validDifficulty(m.difficulty)) player.difficulty = m.difficulty;
     if (m.control === 'swipe' || m.control === 'motion') player.control = m.control;
+    if (validFlight(m.flight)) player.flight = m.flight;
     if (m.name) player.name = cleanName(m.name, player.name);
     pushLobbyState(room);
   },
