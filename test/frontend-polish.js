@@ -51,6 +51,8 @@ assert.match(phone,/id="avatarPicked"/);
 assert.match(phone,/id="avatarGrid"/);
 assert.match(phone,/data-avatar/);
 assert.match(phone,/id="walkonSkip"/);
+// .btn sets display:block, which beats the browser's own [hidden] rule, so hidden buttons need their own rule
+assert.match(phone,/#skipOffline\[hidden\][^{]*\{\s*display:\s*none/,'Skip disconnected player stays hidden until someone is offline');
 assert.match(phone,/skipWalkons/);
 assert.match(tv,/id="walkonOverlay"/);
 assert.match(tv,/class="winnerFigure"/);
